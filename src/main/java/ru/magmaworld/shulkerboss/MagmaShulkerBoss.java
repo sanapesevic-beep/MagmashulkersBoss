@@ -765,5 +765,3 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
                 return Collections.emptyList();
     }
 }
-}
-                            
