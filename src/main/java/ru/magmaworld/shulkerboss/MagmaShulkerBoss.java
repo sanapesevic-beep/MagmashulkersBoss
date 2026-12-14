@@ -1,5 +1,7 @@
 package ru.magmaworld.shulkerboss;
 
+    
+
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.*;
