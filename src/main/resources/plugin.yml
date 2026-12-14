@@ -1,0 +1,9 @@
+name: MagmaShulkerBoss
+version: 1.0
+main: ru.magmaworld.shulkerboss.MagmaShulkerBoss
+api-version: '1.21'
+commands:
+  msb:
+    description: Управление ивентом Магматический Шалкер
+    permission: magmashulker.admin
+    
