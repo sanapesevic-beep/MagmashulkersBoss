@@ -1,0 +1,43 @@
+world: "world"
+spawn-radius:
+  min: 200
+  max: 1500
+
+loot-delay-ms: 200
+break-timeout-seconds: 600
+open-timeout-seconds: 300
+
+rarities:
+  common:
+    display: "&fОбычный Шалкер"
+    shulker-material: "SHULKER_BOX"
+    durability: 250
+    boss-name: "&7Страж Обычного Шалкера"
+    boss-hp: 50.0
+    boss-scale: 1.0
+    boss-damage: 8.0
+  rare:
+    display: "&bРедкий Шалкер"
+    shulker-material: "LIGHT_BLUE_SHULKER_BOX"
+    durability: 500
+    boss-name: "&bСтраж Редкого Шалкера"
+    boss-hp: 100.0
+    boss-scale: 1.0
+    boss-damage: 12.0
+  epic:
+    display: "&5Эпический Шалкер"
+    shulker-material: "PURPLE_SHULKER_BOX"
+    durability: 750
+    boss-name: "&5Страж Эпического Шалкера"
+    boss-hp: 150.0
+    boss-scale: 1.0
+    boss-damage: 16.0
+  legendary:
+    display: "&6&lЛегендарный Шалкер"
+    shulker-material: "ORANGE_SHULKER_BOX"
+    durability: 1000
+    boss-name: "&6&lМини-Босс Легенды"
+    boss-hp: 250.0
+    boss-scale: 0.65
+    boss-damage: 22.0
+    
