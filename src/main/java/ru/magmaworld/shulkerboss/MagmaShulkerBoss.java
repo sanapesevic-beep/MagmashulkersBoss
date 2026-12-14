@@ -234,18 +234,33 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         }
     }
 
-    private Location findSafeLocation(World world, int min, int max) {
-        for (int i = 0; i < 40; i++) {
+        private Location findSafeLocation(World world, int min, int max) {
+        for (int i = 0; i < 120; i++) {
             int x = ThreadLocalRandom.current().nextInt(min, max + 1) * (ThreadLocalRandom.current().nextBoolean() ? 1 : -1);
             int z = ThreadLocalRandom.current().nextInt(min, max + 1) * (ThreadLocalRandom.current().nextBoolean() ? 1 : -1);
-            int y = world.getHighestBlockYAt(x, z);
-            Block ground = world.getBlockAt(x, y, z);
-            if (ground.getType().isSolid() && !ground.isLiquid()) {
-                return new Location(world, x, y + 1, z);
+            int centerY = world.getHighestBlockYAt(x, z);
+            Block ground = world.getBlockAt(x, centerY, z);
+            if (!ground.getType().isSolid() || ground.isLiquid()) continue;
+
+            boolean isFlat = true;
+            for (int dx = -6; dx <= 6; dx += 2) {
+                for (int dz = -6; dz <= 6; dz += 2) {
+                    int checkY = world.getHighestBlockYAt(x + dx, z + dz);
+                    Block checkBlock = world.getBlockAt(x + dx, checkY, z + dz);
+                    if (!checkBlock.getType().isSolid() || checkBlock.isLiquid() || Math.abs(checkY - centerY) > 1) {
+                        isFlat = false;
+                        break;
+                    }
+                }
+                if (!isFlat) break;
+            }
+
+            if (isFlat) {
+                return new Location(world, x, centerY + 1, z);
             }
         }
         return null;
-    }
+        }
         private void spawnHologram() {
         if (shulkerLoc == null || shulkerLoc.getWorld() == null) return;
 
