@@ -58,19 +58,23 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
     private boolean unlocked = false;
     private int secondsLeft = 0;
     private UUID bossUuid;
-    private TextDisplay hologram;
+    private UUID hologramUuid;
     private Inventory secretInventory;
     private final Map<Integer, ItemStack> realLootMap = new HashMap<>();
     private final Map<UUID, Long> clickCooldowns = new HashMap<>();
+    private final Map<UUID, Long> hitCooldowns = new HashMap<>();
     private final Map<Location, BlockData> backupBlocks = new LinkedHashMap<>();
+    private final Set<UUID> regionTestMode = new HashSet<>();
 
     private NamespacedKey bossKey;
+    private NamespacedKey holoKey;
     private NamespacedKey secretSlotKey;
         @Override
     public void onEnable() {
         saveDefaultConfig();
         setupFiles();
         bossKey = new NamespacedKey(this, "msb_boss");
+        holoKey = new NamespacedKey(this, "msb_holo");
         secretSlotKey = new NamespacedKey(this, "msb_slot");
 
         getServer().getPluginManager().registerEvents(this, this);
@@ -104,13 +108,17 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         return LegacyComponentSerializer.legacyAmpersand().deserialize(text);
     }
 
-    // Проверка региона 50x50 вокруг шалкера (±25 блоков по X и Z)
     private boolean isInEventRegion(Location loc) {
         if (shulkerLoc == null || loc == null || loc.getWorld() == null) return false;
         if (!loc.getWorld().equals(shulkerLoc.getWorld())) return false;
         int dx = Math.abs(loc.getBlockX() - shulkerLoc.getBlockX());
         int dz = Math.abs(loc.getBlockZ() - shulkerLoc.getBlockZ());
         return dx <= 25 && dz <= 25;
+    }
+
+    private boolean canBypassRegion(Player player) {
+        if (regionTestMode.contains(player.getUniqueId())) return false;
+        return player.hasPermission("magmashulker.admin");
     }
 
     private void startEventTimerTask() {
@@ -157,10 +165,12 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
             }
         }.runTaskTimer(this, 10L, 10L);
     }
-        public boolean startEvent(String rarityInput) {
+
+    public boolean startEvent(String rarityInput) {
         cleanupEvent();
 
-        List<String> keys = new ArrayList<>(Objects.requireNonNull(getConfig().getConfigurationSection("rarities")).getKeys(false));
+        if (getConfig().getConfigurationSection("rarities") == null) return false;
+        List<String> keys = new ArrayList<>(getConfig().getConfigurationSection("rarities").getKeys(false));
         if (keys.isEmpty()) return false;
 
         String rarity = (rarityInput == null || !keys.contains(rarityInput.toLowerCase()))
@@ -176,33 +186,37 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         Location loc = findSafeLocation(world, minR, maxR);
         if (loc == null) return false;
 
+        loc.getChunk().load(true);
+        loc.getChunk().addPluginChunkTicket(this);
+
         this.activeRarity = rarity;
-        this.shulkerLoc = loc;
+        this.shulkerLoc = loc.getBlock().getLocation();
         this.maxDurability = getConfig().getInt("rarities." + rarity + ".durability", 250);
         this.currentDurability = this.maxDurability;
         this.unlocked = false;
         this.secondsLeft = getConfig().getInt("break-timeout-seconds", 600);
 
-        pasteBuild(loc, rarity);
+        pasteBuild(this.shulkerLoc, rarity);
 
         Material mat = Material.matchMaterial(getConfig().getString("rarities." + rarity + ".shulker-material", "SHULKER_BOX"));
         if (mat == null) mat = Material.SHULKER_BOX;
         this.activeShulkerMat = mat;
 
-        backupBlocks.putIfAbsent(loc.getBlock().getLocation(), loc.getBlock().getBlockData());
-        loc.getBlock().setType(mat);
+        backupBlocks.putIfAbsent(this.shulkerLoc, this.shulkerLoc.getBlock().getBlockData());
+        this.shulkerLoc.getBlock().setType(mat);
 
         spawnHologram();
 
-        int bx = loc.getBlockX() + 2;
-        int bz = loc.getBlockZ() + 2;
+        int bx = this.shulkerLoc.getBlockX() + 2;
+        int bz = this.shulkerLoc.getBlockZ() + 2;
         int by = world.getHighestBlockYAt(bx, bz) + 1;
         spawnBoss(new Location(world, bx + 0.5, by, bz + 0.5), rarity);
 
         prepareSecretLoot(rarity);
 
         String display = getConfig().getString("rarities." + rarity + ".display", rarity);
-        Bukkit.broadcast(color("&6&l[MagmaWorld] &fПоявился " + display + " &fна координатах: &e" + loc.getBlockX() + " " + loc.getBlockY() + " " + loc.getBlockZ() + " &7(10 мин. на взлом)"));
+        Bukkit.broadcast(color("&6&l[MagmaWorld] &fПоявился " + display + " &fна координатах: &e"
+                + this.shulkerLoc.getBlockX() + " " + this.shulkerLoc.getBlockY() + " " + this.shulkerLoc.getBlockZ() + " &7(10 мин. на взлом)"));
 
         return true;
     }
@@ -223,7 +237,7 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
             BlockData data = Bukkit.createBlockData(parts[3]);
 
             Block target = center.clone().add(dx, dy, dz).getBlock();
-            backupBlocks.put(target.getLocation(), target.getBlockData());
+            backupBlocks.putIfAbsent(target.getLocation(), target.getBlockData());
             target.setBlockData(data, false);
         }
     }
@@ -241,10 +255,21 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         return null;
     }
         private void spawnHologram() {
-        if (shulkerLoc == null) return;
+        if (shulkerLoc == null || shulkerLoc.getWorld() == null) return;
+
+        for (Entity nearby : shulkerLoc.getWorld().getNearbyEntities(shulkerLoc, 4, 4, 4)) {
+            if (nearby.getPersistentDataContainer().has(holoKey, PersistentDataType.BYTE)) {
+                nearby.remove();
+            }
+        }
+
         Location holoLoc = shulkerLoc.clone().add(0.5, 1.5, 0.5);
-        hologram = (TextDisplay) shulkerLoc.getWorld().spawnEntity(holoLoc, EntityType.TEXT_DISPLAY);
-        hologram.setBillboard(Display.Billboard.CENTER);
+        TextDisplay display = (TextDisplay) shulkerLoc.getWorld().spawnEntity(holoLoc, EntityType.TEXT_DISPLAY);
+        display.setBillboard(Display.Billboard.CENTER);
+        display.setViewRange(64.0f);
+        display.setShadowed(true);
+        display.getPersistentDataContainer().set(holoKey, PersistentDataType.BYTE, (byte) 1);
+        this.hologramUuid = display.getUniqueId();
         updateHologram();
     }
 
@@ -255,7 +280,14 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
     }
 
     private void updateHologram() {
-        if (hologram == null || !hologram.isValid()) return;
+        if (shulkerLoc == null) return;
+        Entity ent = (hologramUuid != null) ? Bukkit.getEntity(hologramUuid) : null;
+
+        if (!(ent instanceof TextDisplay hologram) || !hologram.isValid()) {
+            spawnHologram();
+            return;
+        }
+
         String display = getConfig().getString("rarities." + activeRarity + ".display", activeRarity);
         String timeStr = formatTime(secondsLeft);
 
@@ -312,6 +344,15 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
     }
 
     public void cleanupEvent() {
+        if (shulkerLoc != null && shulkerLoc.getWorld() != null) {
+            shulkerLoc.getChunk().removePluginChunkTicket(this);
+            for (Entity nearby : shulkerLoc.getWorld().getNearbyEntities(shulkerLoc, 5, 5, 5)) {
+                if (nearby.getPersistentDataContainer().has(holoKey, PersistentDataType.BYTE)) {
+                    nearby.remove();
+                }
+            }
+        }
+
         if (!backupBlocks.isEmpty()) {
             List<Location> locs = new ArrayList<>(backupBlocks.keySet());
             Collections.reverse(locs);
@@ -323,9 +364,10 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         shulkerLoc = null;
         secondsLeft = 0;
 
-        if (hologram != null && hologram.isValid()) {
-            hologram.remove();
-            hologram = null;
+        if (hologramUuid != null) {
+            Entity ent = Bukkit.getEntity(hologramUuid);
+            if (ent != null) ent.remove();
+            hologramUuid = null;
         }
         if (bossUuid != null) {
             Entity ent = Bukkit.getEntity(bossUuid);
@@ -335,35 +377,19 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         realLootMap.clear();
         unlocked = false;
     }
-        @EventHandler(priority = EventPriority.LOWEST)
-    public void onBlockBreak(BlockBreakEvent event) {
+
+    private void handleShulkerHit(Player player) {
         if (shulkerLoc == null) return;
-        Location blockLoc = event.getBlock().getLocation();
-
-        if (!blockLoc.equals(shulkerLoc)) {
-            if (isInEventRegion(blockLoc) && !event.getPlayer().hasPermission("magmashulker.admin")) {
-                event.setCancelled(true);
-                event.setDropItems(false);
-                event.getPlayer().sendActionBar(color("&cТерритория ивента защищена (50x50)!"));
-            }
-            return;
-        }
-
-        event.setCancelled(true);
-        event.setDropItems(false);
-
-        Bukkit.getScheduler().runTask(this, () -> {
-            if (shulkerLoc != null && activeShulkerMat != null) {
-                shulkerLoc.getBlock().setType(activeShulkerMat);
-            }
-        });
-
-        Player player = event.getPlayer();
 
         if (unlocked) {
-            player.sendMessage(color("&aШалкер уже сломан! Нажми по нему ПКМ, чтобы забрать лут."));
+            player.sendActionBar(color("&aШалкер уже сломан! Нажми по нему ПКМ, чтобы забрать лут."));
             return;
         }
+
+        long now = System.currentTimeMillis();
+        long lastHit = hitCooldowns.getOrDefault(player.getUniqueId(), 0L);
+        if (now - lastHit < 150L) return;
+        hitCooldowns.put(player.getUniqueId(), now);
 
         currentDurability--;
         shulkerLoc.getWorld().playSound(shulkerLoc, Sound.BLOCK_ANVIL_LAND, 0.4f, 1.8f);
@@ -375,64 +401,122 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
             secondsLeft = getConfig().getInt("open-timeout-seconds", 300);
             shulkerLoc.getWorld().playSound(shulkerLoc, Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.2f);
             Bukkit.broadcast(color("&6&l[MagmaWorld] &e" + player.getName() + " &fвзломал шалкер! Он исчезнет через &e5 минут&f!"));
+        } else {
+            player.sendActionBar(color("&6Прочность шалкера: &c" + currentDurability + "&7/&a" + maxDurability));
         }
 
         updateHologram();
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
+    public void onBlockBreak(BlockBreakEvent event) {
+        if (shulkerLoc == null) return;
+        Location blockLoc = event.getBlock().getLocation();
+
+        if (blockLoc.equals(shulkerLoc)) {
+            event.setCancelled(true);
+            event.setDropItems(false);
+            handleShulkerHit(event.getPlayer());
+            return;
+        }
+
+        if (isInEventRegion(blockLoc) && !canBypassRegion(event.getPlayer())) {
+            event.setCancelled(true);
+            event.setDropItems(false);
+            event.getPlayer().sendActionBar(color("&cТерритория ивента защищена (50x50)!"));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onBlockPlace(BlockPlaceEvent event) {
-        if (shulkerLoc != null && isInEventRegion(event.getBlock().getLocation()) && !event.getPlayer().hasPermission("magmashulker.admin")) {
+        if (shulkerLoc != null && isInEventRegion(event.getBlock().getLocation()) && !canBypassRegion(event.getPlayer())) {
             event.setCancelled(true);
             event.getPlayer().sendActionBar(color("&cНельзя строить в зоне ивента (50x50)!"));
         }
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onBucketEmpty(PlayerBucketEmptyEvent event) {
-        if (shulkerLoc != null && isInEventRegion(event.getBlock().getLocation()) && !event.getPlayer().hasPermission("magmashulker.admin")) {
+        if (shulkerLoc != null && isInEventRegion(event.getBlock().getLocation()) && !canBypassRegion(event.getPlayer())) {
             event.setCancelled(true);
+            event.getPlayer().sendActionBar(color("&cНельзя разливать жидкости в зоне ивента (50x50)!"));
         }
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onBucketFill(PlayerBucketFillEvent event) {
-        if (shulkerLoc != null && isInEventRegion(event.getBlock().getLocation()) && !event.getPlayer().hasPermission("magmashulker.admin")) {
+        if (shulkerLoc != null && isInEventRegion(event.getBlock().getLocation()) && !canBypassRegion(event.getPlayer())) {
             event.setCancelled(true);
         }
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onPistonExtend(BlockPistonExtendEvent event) {
+        if (shulkerLoc == null) return;
+        if (isInEventRegion(event.getBlock().getLocation())) {
+            event.setCancelled(true);
+            return;
+        }
+        for (Block b : event.getBlocks()) {
+            if (isInEventRegion(b.getLocation()) || isInEventRegion(b.getRelative(event.getDirection()).getLocation())) {
+                event.setCancelled(true);
+                return;
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onPistonRetract(BlockPistonRetractEvent event) {
+        if (shulkerLoc == null) return;
+        if (isInEventRegion(event.getBlock().getLocation())) {
+            event.setCancelled(true);
+            return;
+        }
+        for (Block b : event.getBlocks()) {
+            if (isInEventRegion(b.getLocation())) {
+                event.setCancelled(true);
+                return;
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onEntityExplode(EntityExplodeEvent event) {
         if (shulkerLoc != null) {
             event.blockList().removeIf(b -> isInEventRegion(b.getLocation()));
         }
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onBlockExplode(BlockExplodeEvent event) {
         if (shulkerLoc != null) {
             event.blockList().removeIf(b -> isInEventRegion(b.getLocation()));
         }
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onInteract(PlayerInteractEvent event) {
         if (event.getHand() != EquipmentSlot.HAND) return;
-        if (event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
         if (event.getClickedBlock() == null || shulkerLoc == null) return;
         if (!event.getClickedBlock().getLocation().equals(shulkerLoc)) return;
 
-        event.setCancelled(true);
         Player player = event.getPlayer();
 
-        if (!unlocked) {
-            player.sendMessage(color("&cСначала сломай шалкер! Осталось прочности: &e" + currentDurability));
-            player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 1.0f, 1.0f);
+        if (event.getAction() == Action.LEFT_CLICK_BLOCK) {
+            event.setCancelled(true);
+            handleShulkerHit(player);
             return;
         }
 
-        player.openInventory(secretInventory);
+        if (event.getAction() == Action.RIGHT_CLICK_BLOCK) {
+            event.setCancelled(true);
+            if (!unlocked) {
+                player.sendMessage(color("&cСначала сломай шалкер! Осталось прочности: &e" + currentDurability));
+                player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 1.0f, 1.0f);
+                return;
+            }
+            player.openInventory(secretInventory);
+        }
     }
 
     @EventHandler
@@ -477,7 +561,8 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
             }
         }
     }
-        @EventHandler
+
+    @EventHandler
     public void onInventoryClose(InventoryCloseEvent event) {
         String title = LegacyComponentSerializer.legacyAmpersand().serialize(event.getView().title());
         if (title.startsWith("&8Редактор лута: ")) {
@@ -542,6 +627,7 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
             sender.sendMessage(color("&6/msb edit <common|rare|epic|legendary> &7- Настроить лут"));
             sender.sendMessage(color("&6/msb pos1 / pos2 / center &7- Выделить постройку и точку шалкера"));
             sender.sendMessage(color("&6/msb savebuild <default|common|rare|epic|legendary> &7- Сохранить постройку"));
+            sender.sendMessage(color("&6/msb testregion &7- Проверить защиту региона 50x50 (игнорирует OP)"));
             sender.sendMessage(color("&6/msb stop &7- Остановить активный ивент"));
             sender.sendMessage(color("&6/msb reload &7- Перезагрузить конфиг"));
             return true;
@@ -639,6 +725,16 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
                     e.printStackTrace();
                 }
             }
+            case "testregion" -> {
+                if (!(sender instanceof Player player)) return true;
+                if (regionTestMode.contains(player.getUniqueId())) {
+                    regionTestMode.remove(player.getUniqueId());
+                    player.sendMessage(color("&aРежим теста региона ВЫКЛЮЧЕН."));
+                } else {
+                    regionTestMode.add(player.getUniqueId());
+                    player.sendMessage(color("&eРежим теста региона ВКЛЮЧЕН (50x50 защищён от тебя)."));
+                }
+            }
             case "stop" -> {
                 cleanupEvent();
                 sender.sendMessage(color("&eАктивный ивент остановлен, постройка убрана."));
@@ -656,7 +752,7 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (!sender.hasPermission("magmashulker.admin")) return Collections.emptyList();
         if (args.length == 1) {
-            return List.of("start", "edit", "pos1", "pos2", "center", "savebuild", "stop", "reload");
+            return List.of("start", "edit", "pos1", "pos2", "center", "savebuild", "testregion", "stop", "reload");
         }
         if (args.length == 2) {
             if (args[0].equalsIgnoreCase("start") || args[0].equalsIgnoreCase("edit")) {
@@ -667,5 +763,4 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
             }
         }
         return Collections.emptyList();
-    }
-}
+                            
