@@ -205,7 +205,8 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         spawnBoss(new Location(world, bx + 0.5, by, bz + 0.5), rarity);
 
         prepareSecretLoot(rarity);
-
+            
+        System.setProperty("magmaevents.last_coords", this.shulkerLoc.getBlockX() + " " + this.shulkerLoc.getBlockY() + " " + this.shulkerLoc.getBlockZ());
         String display = getConfig().getString("rarities." + rarity + ".display", rarity);
         Bukkit.broadcast(color("&6&l[MagmaWorld] &fПоявился " + display + " &fна координатах: &e"
                 + this.shulkerLoc.getBlockX() + " " + this.shulkerLoc.getBlockY() + " " + this.shulkerLoc.getBlockZ() + " &7(10 мин. на взлом)"));
