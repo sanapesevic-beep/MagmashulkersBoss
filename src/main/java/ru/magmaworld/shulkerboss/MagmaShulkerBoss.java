@@ -33,6 +33,7 @@ import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.scheduler.BukkitTask;
 
 import java.io.File;
 import java.io.IOException;
@@ -63,9 +64,16 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
     private UUID hologramUuid;
     private Inventory secretInventory;
 
+    private BukkitTask lootAnimTask;
+    private boolean lootAnimationStarted = false;
+    private boolean lootAnimationRunning = false;
+    private int lootAnimIndex = 0;
+    private List<Integer> lootAnimOrder = Collections.emptyList();
+
     private final List<LootEntry> lootPool = new ArrayList<>();
     private final Map<UUID, Long> clickCooldowns = new HashMap<>();
     private final Map<UUID, Long> breakCooldowns = new HashMap<>();
+    private final Map<UUID, Long> regionMsgCooldowns = new HashMap<>();
     private final Map<Location, BlockData> backupBlocks = new LinkedHashMap<>();
     private final Map<String, Integer> editorChances = new HashMap<>();
 
@@ -122,6 +130,13 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         int dx = Math.abs(loc.getBlockX() - shulkerLoc.getBlockX());
         int dz = Math.abs(loc.getBlockZ() - shulkerLoc.getBlockZ());
         return dx <= 25 && dz <= 25;
+    }
+
+    private void sendEventRegionMessage(Player player) {
+        long now = System.currentTimeMillis();
+        if (now - regionMsgCooldowns.getOrDefault(player.getUniqueId(), 0L) < 1200L) return;
+        regionMsgCooldowns.put(player.getUniqueId(), now);
+        player.sendActionBar(color("&cЗона ивента запривачена!"));
     }
 
     private void startEventTimerTask() {
@@ -182,7 +197,8 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
                 ? keys.get(ThreadLocalRandom.current().nextInt(keys.size()))
                 : rarityInput.toLowerCase();
 
-        World world = Bukkit.getWorld(getConfig().getString("world", "world"));
+        String worldName = getConfig().getString("world", getConfig().getString("World", "world"));
+        World world = Bukkit.getWorld(worldName);
         if (world == null) return false;
 
         int minR = getConfig().getInt("spawn-radius.min", 200);
@@ -201,6 +217,9 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         this.unlocked = false;
         this.lootEmptiedTimer = false;
         this.secondsLeft = getConfig().getInt("break-timeout-seconds", 600);
+        this.lootAnimationStarted = false;
+        this.lootAnimationRunning = false;
+        this.lootAnimIndex = 0;
 
         pasteBuild(this.shulkerLoc, rarity);
 
@@ -348,18 +367,93 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
 
             if (realItem != null && realItem.getType() != Material.AIR) {
                 lootPool.add(new LootEntry(realItem.clone(), Math.max(1, chance)));
+            }
+        }
+
+        lootAnimOrder = buildSpiralOrder54();
+        lootAnimIndex = 0;
+        this.remainingRolls = lootPool.isEmpty() ? 0 : Math.max(1, getConfig().getInt("rarities." + rarity + ".rolls", 54));
+    }
+
+    private void startSharedLootAnimation() {
+        if (lootAnimationStarted || lootAnimationRunning || lootPool.isEmpty() || secretInventory == null) return;
+        lootAnimationStarted = true;
+        lootAnimationRunning = true;
+        lootAnimIndex = 0;
+
+        lootAnimTask = Bukkit.getScheduler().runTaskTimer(this, () -> {
+            if (shulkerLoc == null || secretInventory == null) {
+                stopLootAnimationTask();
+                return;
+            }
+
+            int perTick = 3;
+            for (int k = 0; k < perTick && lootAnimIndex < lootAnimOrder.size(); k++, lootAnimIndex++) {
+                int slot = lootAnimOrder.get(lootAnimIndex);
                 ItemStack mask = new ItemStack(ThreadLocalRandom.current().nextBoolean() ? Material.MAGMA_CREAM : Material.BLAZE_ROD);
                 ItemMeta meta = mask.getItemMeta();
                 meta.displayName(color("&6&lЗасекреченный предмет"));
                 meta.lore(List.of(color("&7Нажми, чтобы забрать лут!"), color("&8Задержка: 0.2 сек.")));
-                meta.getPersistentDataContainer().set(secretSlotKey, PersistentDataType.INTEGER, i);
+                meta.getPersistentDataContainer().set(secretSlotKey, PersistentDataType.INTEGER, slot);
                 mask.setItemMeta(meta);
-                secretInventory.setItem(i, mask);
+                secretInventory.setItem(slot, mask);
+            }
+
+            if (shulkerLoc != null && shulkerLoc.getWorld() != null) {
+                shulkerLoc.getWorld().playSound(shulkerLoc, Sound.UI_BUTTON_CLICK, 0.35f, 1.4f + (lootAnimIndex / 54.0f) * 0.5f);
+            }
+
+            if (lootAnimIndex >= lootAnimOrder.size()) {
+                lootAnimationRunning = false;
+                if (shulkerLoc != null && shulkerLoc.getWorld() != null) {
+                    shulkerLoc.getWorld().playSound(shulkerLoc, Sound.BLOCK_CHEST_OPEN, 0.6f, 1.2f);
+                }
+                stopLootAnimationTask();
+            }
+        }, 1L, 2L);
+    }
+
+    private void stopLootAnimationTask() {
+        if (lootAnimTask != null) {
+            lootAnimTask.cancel();
+            lootAnimTask = null;
+        }
+        lootAnimationRunning = false;
+    }
+
+    private List<Integer> buildSpiralOrder54() {
+        boolean[][] visited = new boolean[6][9];
+        List<Integer> result = new ArrayList<>(54);
+        int top = 0, bottom = 5, left = 0, right = 8;
+
+        while (top <= bottom && left <= right) {
+            for (int c = left; c <= right; c++) addSlot(visited, result, top, c);
+            top++;
+            for (int r = top; r <= bottom; r++) addSlot(visited, result, r, right);
+            right--;
+            if (top <= bottom) {
+                for (int c = right; c >= left; c--) addSlot(visited, result, bottom, c);
+                bottom--;
+            }
+            if (left <= right) {
+                for (int r = bottom; r >= top; r--) addSlot(visited, result, r, left);
+                left++;
             }
         }
-        this.remainingRolls = Math.max(1, getConfig().getInt("rarities." + rarity + ".rolls", lootPool.size()));
+        return result;
+    }
+
+    private void addSlot(boolean[][] visited, List<Integer> result, int r, int c) {
+        if (!visited[r][c]) {
+            visited[r][c] = true;
+            result.add(r * 9 + c);
+        }
     }
         public void cleanupEvent() {
+        stopLootAnimationTask();
+        lootAnimationStarted = false;
+        lootAnimIndex = 0;
+
         if (shulkerLoc != null && shulkerLoc.getWorld() != null) {
             shulkerLoc.getChunk().removePluginChunkTicket(this);
             for (Entity nearby : shulkerLoc.getWorld().getNearbyEntities(shulkerLoc, 5, 5, 5)) {
@@ -425,6 +519,27 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         updateHologram();
     }
 
+    private boolean isBlockedSpecialItem(ItemStack item) {
+        if (item == null || item.getType() == Material.AIR) return false;
+        Material type = item.getType();
+        if (type == Material.MAGMA_BLOCK || type == Material.FIRE_CHARGE) return true;
+
+        if (item.hasItemMeta()) {
+            ItemMeta meta = item.getItemMeta();
+            if (meta.hasDisplayName()) {
+                String plain = LegacyComponentSerializer.legacySection().serialize(meta.displayName()).toLowerCase(Locale.ROOT);
+                if (plain.contains("магма") || plain.contains("трапк") || plain.contains("клетк") || plain.contains("феникс") || plain.contains("платформ")) {
+                    return true;
+                }
+            }
+            String pdcDump = meta.getPersistentDataContainer().toString().toLowerCase(Locale.ROOT);
+            if (pdcDump.contains("magma_cage") || pdcDump.contains("phoenix_platform")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @EventHandler(priority = EventPriority.LOWEST)
     public void onBlockBreak(BlockBreakEvent event) {
         if (shulkerLoc == null) return;
@@ -447,7 +562,7 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         if (isInEventRegion(blockLoc)) {
             event.setCancelled(true);
             event.setDropItems(false);
-            event.getPlayer().sendActionBar(color("&cТерритория ивента защищена (50x50)!"));
+            sendEventRegionMessage(event.getPlayer());
         }
     }
 
@@ -455,7 +570,7 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
     public void onBlockPlace(BlockPlaceEvent event) {
         if (shulkerLoc != null && isInEventRegion(event.getBlock().getLocation())) {
             event.setCancelled(true);
-            event.getPlayer().sendActionBar(color("&cНельзя строить в зоне ивента (50x50)!"));
+            sendEventRegionMessage(event.getPlayer());
         }
     }
 
@@ -463,7 +578,7 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
     public void onBucketEmpty(PlayerBucketEmptyEvent event) {
         if (shulkerLoc != null && isInEventRegion(event.getBlock().getLocation())) {
             event.setCancelled(true);
-            event.getPlayer().sendActionBar(color("&cНельзя разливать жидкости в зоне ивента (50x50)!"));
+            sendEventRegionMessage(event.getPlayer());
         }
     }
 
@@ -516,19 +631,35 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onInteract(PlayerInteractEvent event) {
+        if (event.getHand() != EquipmentSlot.HAND && event.getHand() != EquipmentSlot.OFF_HAND) return;
+        if (shulkerLoc == null) return;
+
+        Player player = event.getPlayer();
+        Location checkLoc = event.getClickedBlock() != null ? event.getClickedBlock().getLocation() : player.getLocation();
+
+        if (isInEventRegion(checkLoc) && (event.getAction() == Action.RIGHT_CLICK_AIR || event.getAction() == Action.RIGHT_CLICK_BLOCK)) {
+            if (isBlockedSpecialItem(event.getItem())) {
+                event.setCancelled(true);
+                player.sendActionBar(color("&cЭтот предмет нельзя использовать в зоне ивента!"));
+                return;
+            }
+        }
+
         if (event.getHand() != EquipmentSlot.HAND) return;
-        if (event.getClickedBlock() == null || shulkerLoc == null) return;
-        if (!event.getClickedBlock().getLocation().equals(shulkerLoc)) return;
+        if (event.getClickedBlock() == null || !event.getClickedBlock().getLocation().equals(shulkerLoc)) return;
 
         if (event.getAction() == Action.RIGHT_CLICK_BLOCK) {
             event.setCancelled(true);
-            Player player = event.getPlayer();
             if (!unlocked) {
                 player.sendMessage(color("&cСначала сломай шалкер! Осталось прочности: &e" + currentDurability));
                 player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 1.0f, 1.0f);
                 return;
             }
+            if (secretInventory == null) {
+                prepareSecretLoot(activeRarity);
+            }
             player.openInventory(secretInventory);
+            startSharedLootAnimation();
         }
     }
 
@@ -618,6 +749,8 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
 
         if (secretInventory != null && event.getInventory().equals(secretInventory)) {
             event.setCancelled(true);
+            if (lootAnimationRunning) return;
+
             ItemStack clicked = event.getCurrentItem();
             if (clicked == null || !clicked.hasItemMeta()) return;
 
