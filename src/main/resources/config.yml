@@ -12,6 +12,7 @@ rarities:
     display: "&fОбычный Шалкер"
     shulker-material: "SHULKER_BOX"
     durability: 250
+    rolls: 54
     boss-name: "&7Страж Обычного Шалкера"
     boss-hp: 50.0
     boss-scale: 1.0
@@ -20,6 +21,7 @@ rarities:
     display: "&bРедкий Шалкер"
     shulker-material: "LIGHT_BLUE_SHULKER_BOX"
     durability: 500
+    rolls: 54
     boss-name: "&bСтраж Редкого Шалкера"
     boss-hp: 100.0
     boss-scale: 1.0
@@ -28,15 +30,17 @@ rarities:
     display: "&5Эпический Шалкер"
     shulker-material: "PURPLE_SHULKER_BOX"
     durability: 750
+    rolls: 54
     boss-name: "&5Страж Эпического Шалкера"
     boss-hp: 150.0
     boss-scale: 1.0
     boss-damage: 16.0
   legendary:
-    display: "&6&lЛегендарный Шалкер"
+    display: "&6Легендарный Шалкер"
     shulker-material: "ORANGE_SHULKER_BOX"
     durability: 1000
-    boss-name: "&6&lМини-Босс Легенды"
+    rolls: 54
+    boss-name: "&6Мини-Босс Легенды"
     boss-hp: 250.0
     boss-scale: 0.65
     boss-damage: 22.0
