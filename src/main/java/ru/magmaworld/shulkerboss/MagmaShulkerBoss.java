@@ -2,6 +2,7 @@ package ru.magmaworld.shulkerboss;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.*;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.block.Block;
@@ -13,6 +14,7 @@ import org.bukkit.command.TabCompleter;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.*;
+import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -21,11 +23,14 @@ import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.entity.ProjectileLaunchEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
 import org.bukkit.event.player.PlayerBucketFillEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
@@ -39,6 +44,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.Collectors;
 
 public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
 
@@ -75,14 +81,15 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
     private final Map<UUID, Long> breakCooldowns = new HashMap<>();
     private final Map<UUID, Long> regionMsgCooldowns = new HashMap<>();
     private final Map<Location, BlockData> backupBlocks = new LinkedHashMap<>();
-    private final Map<String, Integer> editorChances = new HashMap<>();
+    private final Map<String, Double> editorChances = new HashMap<>();
+    private final Map<UUID, PendingChance> pendingChances = new HashMap<>();
 
     private NamespacedKey bossKey;
     private NamespacedKey holoKey;
     private NamespacedKey secretSlotKey;
-    private NamespacedKey chanceKey;
 
-    private record LootEntry(ItemStack item, int chance) {}
+    private record LootEntry(ItemStack item, double chance) {}
+    private record PendingChance(String rarity, int slot) {}
 
     @Override
     public void onEnable() {
@@ -91,7 +98,6 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         bossKey = new NamespacedKey(this, "msb_boss");
         holoKey = new NamespacedKey(this, "msb_holo");
         secretSlotKey = new NamespacedKey(this, "msb_slot");
-        chanceKey = new NamespacedKey(this, "msb_chance");
 
         getServer().getPluginManager().registerEvents(this, this);
         Objects.requireNonNull(getCommand("msb")).setExecutor(this);
@@ -103,6 +109,7 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
 
     @Override
     public void onDisable() {
+        pendingChances.clear();
         cleanupEvent();
     }
 
@@ -356,17 +363,16 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
 
     private void prepareSecretLoot(String rarity) {
         lootPool.clear();
-        editorChances.clear();
         String display = getConfig().getString("rarities." + rarity + ".display", "Шалкер");
         secretInventory = Bukkit.createInventory(null, 54, color("&8Тайник: " + display));
 
         for (int i = 0; i < 54; i++) {
             ItemStack realItem = lootConfig.getItemStack(rarity + "." + i + ".item");
             if (realItem == null) realItem = lootConfig.getItemStack(rarity + "." + i);
-            int chance = lootConfig.getInt(rarity + "." + i + ".chance", 50);
+            double chance = Math.max(0.01, Math.min(100.0, lootConfig.getDouble(rarity + "." + i + ".chance", 100.0)));
 
             if (realItem != null && realItem.getType() != Material.AIR) {
-                lootPool.add(new LootEntry(realItem.clone(), Math.max(1, chance)));
+                lootPool.add(new LootEntry(realItem.clone(), chance));
             }
         }
 
@@ -420,8 +426,7 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         }
         lootAnimationRunning = false;
     }
-
-    private List<Integer> buildSpiralOrder54() {
+        private List<Integer> buildSpiralOrder54() {
         boolean[][] visited = new boolean[6][9];
         List<Integer> result = new ArrayList<>(54);
         int top = 0, bottom = 5, left = 0, right = 8;
@@ -449,7 +454,8 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
             result.add(r * 9 + c);
         }
     }
-        public void cleanupEvent() {
+
+    public void cleanupEvent() {
         stopLootAnimationTask();
         lootAnimationStarted = false;
         lootAnimIndex = 0;
@@ -521,15 +527,33 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
 
     private boolean isBlockedSpecialItem(ItemStack item) {
         if (item == null || item.getType() == Material.AIR) return false;
-        Material type = item.getType();
-        if (type == Material.MAGMA_BLOCK || type == Material.FIRE_CHARGE) return true;
+
+        Set<String> blockedMaterials = new HashSet<>(getConfig().getStringList("blocked-items.materials"));
+        if (blockedMaterials.isEmpty()) {
+            blockedMaterials.addAll(List.of("MAGMA_BLOCK", "FIRE_CHARGE"));
+        }
+        if (blockedMaterials.contains(item.getType().name())) return true;
+
+        List<String> keywords = getConfig().getStringList("blocked-items.name-contains");
+        if (keywords.isEmpty()) {
+            keywords = List.of("магм", "трап", "клетк", "феникс", "платформ");
+        }
 
         if (item.hasItemMeta()) {
             ItemMeta meta = item.getItemMeta();
             if (meta.hasDisplayName()) {
-                String plain = LegacyComponentSerializer.legacySection().serialize(meta.displayName()).toLowerCase(Locale.ROOT);
-                if (plain.contains("магма") || plain.contains("трапк") || plain.contains("клетк") || plain.contains("феникс") || plain.contains("платформ")) {
-                    return true;
+                String plain = PlainTextComponentSerializer.plainText().serialize(meta.displayName()).toLowerCase(Locale.ROOT);
+                for (String kw : keywords) {
+                    if (plain.contains(kw.toLowerCase(Locale.ROOT))) return true;
+                }
+            }
+            if (meta.hasLore() && meta.lore() != null) {
+                String lorePlain = meta.lore().stream()
+                        .map(c -> PlainTextComponentSerializer.plainText().serialize(c))
+                        .collect(Collectors.joining(" "))
+                        .toLowerCase(Locale.ROOT);
+                for (String kw : keywords) {
+                    if (lorePlain.contains(kw.toLowerCase(Locale.ROOT))) return true;
                 }
             }
             String pdcDump = meta.getPersistentDataContainer().toString().toLowerCase(Locale.ROOT);
@@ -568,7 +592,9 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onBlockPlace(BlockPlaceEvent event) {
-        if (shulkerLoc != null && isInEventRegion(event.getBlock().getLocation())) {
+        if (shulkerLoc == null) return;
+        Location blockLoc = event.getBlock().getLocation();
+        if (isInEventRegion(blockLoc)) {
             event.setCancelled(true);
             sendEventRegionMessage(event.getPlayer());
         }
@@ -629,6 +655,19 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         if (shulkerLoc != null) event.blockList().removeIf(b -> isInEventRegion(b.getLocation()));
     }
 
+    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    public void onProjectileLaunch(ProjectileLaunchEvent event) {
+        if (shulkerLoc == null) return;
+        if (event.getEntity().getShooter() instanceof Player player && isInEventRegion(player.getLocation())) {
+            ItemStack main = player.getInventory().getItemInMainHand();
+            ItemStack off = player.getInventory().getItemInOffHand();
+            if (isBlockedSpecialItem(main) || isBlockedSpecialItem(off)) {
+                event.setCancelled(true);
+                sendEventRegionMessage(player);
+            }
+        }
+    }
+
     @EventHandler(priority = EventPriority.LOWEST)
     public void onInteract(PlayerInteractEvent event) {
         if (event.getHand() != EquipmentSlot.HAND && event.getHand() != EquipmentSlot.OFF_HAND) return;
@@ -637,9 +676,14 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         Player player = event.getPlayer();
         Location checkLoc = event.getClickedBlock() != null ? event.getClickedBlock().getLocation() : player.getLocation();
 
+        ItemStack handItem = event.getHand() == EquipmentSlot.OFF_HAND
+                ? player.getInventory().getItemInOffHand()
+                : player.getInventory().getItemInMainHand();
+
         if (isInEventRegion(checkLoc) && (event.getAction() == Action.RIGHT_CLICK_AIR || event.getAction() == Action.RIGHT_CLICK_BLOCK)) {
-            if (isBlockedSpecialItem(event.getItem())) {
+            if (isBlockedSpecialItem(handItem)) {
                 event.setCancelled(true);
+                event.setUseItemInHand(Event.Result.DENY);
                 player.sendActionBar(color("&cЭтот предмет нельзя использовать в зоне ивента!"));
                 return;
             }
@@ -662,46 +706,58 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
             startSharedLootAnimation();
         }
     }
-
-    private LootEntry rollLootEntry() {
+        private LootEntry rollLootEntry() {
         if (lootPool.isEmpty()) return null;
-        int totalWeight = 0;
+        double totalWeight = 0.0;
         for (LootEntry entry : lootPool) {
-            totalWeight += Math.max(1, entry.chance());
+            totalWeight += Math.max(0.01, entry.chance());
         }
-        int roll = ThreadLocalRandom.current().nextInt(totalWeight);
-        int acc = 0;
+        double roll = ThreadLocalRandom.current().nextDouble() * totalWeight;
+        double acc = 0.0;
         for (LootEntry entry : lootPool) {
-            acc += Math.max(1, entry.chance());
+            acc += Math.max(0.01, entry.chance());
             if (roll < acc) return entry;
         }
         return lootPool.get(lootPool.size() - 1);
     }
 
-    private ItemStack buildEditorDisplayItem(ItemStack raw, int chance) {
-        ItemStack copy = raw.clone();
-        ItemMeta meta = copy.getItemMeta();
-        if (meta != null) {
-            meta.getPersistentDataContainer().set(chanceKey, PersistentDataType.INTEGER, chance);
-            List<String> lore = new ArrayList<>();
-            lore.add("&7Шанс: &e" + chance + "%");
-            lore.add("&aЛКМ &7— &a+5% &7| &cПКМ &7— &c-5%");
-            lore.add("&6Shift+ПКМ &7— забрать предмет");
-            meta.lore(lore.stream().map(this::color).toList());
-            copy.setItemMeta(meta);
+    private void openLootEditor(Player player, String rarity) {
+        String title = "&8Редактор лута: " + rarity;
+        Inventory editor = Bukkit.createInventory(null, 54, color(title));
+        for (int i = 0; i < 54; i++) {
+            ItemStack saved = lootConfig.getItemStack(rarity + "." + i + ".item");
+            if (saved == null) saved = lootConfig.getItemStack(rarity + "." + i);
+            double chance = Math.max(0.01, Math.min(100.0, lootConfig.getDouble(rarity + "." + i + ".chance", 100.0)));
+            if (saved != null && saved.getType() != Material.AIR) {
+                editor.setItem(i, saved.clone());
+                editorChances.put(rarity + ":" + i, chance);
+            }
         }
-        return copy;
+        player.openInventory(editor);
     }
 
-    private ItemStack stripEditorMeta(ItemStack item) {
-        ItemStack clean = item.clone();
-        ItemMeta meta = clean.getItemMeta();
-        if (meta != null) {
-            meta.getPersistentDataContainer().remove(chanceKey);
-            meta.lore(null);
-            clean.setItemMeta(meta);
+    private void saveEditorInventory(Player player, String rarity, Inventory inv) {
+        String prefix = rarity + ":";
+        for (int i = 0; i < 54; i++) {
+            ItemStack item = inv.getItem(i);
+            if (item != null && item.getType() != Material.AIR) {
+                double chance = Math.max(0.01, Math.min(100.0, editorChances.getOrDefault(prefix + i, 100.0)));
+                lootConfig.set(rarity + "." + i + ".item", item.clone());
+                lootConfig.set(rarity + "." + i + ".chance", chance);
+                editorChances.put(prefix + i, chance);
+            } else {
+                lootConfig.set(rarity + "." + i, null);
+                editorChances.remove(prefix + i);
+            }
         }
-        return clean;
+        try {
+            lootConfig.save(lootFile);
+            if (player != null) {
+                player.sendMessage(color("&aЛут для редкости &e" + rarity + " &aсохранён (54 слота, точные шансы)!"));
+            }
+        } catch (IOException e) {
+            e.printStackTrace();
+        }
     }
 
     @EventHandler
@@ -711,38 +767,20 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
         String title = LegacyComponentSerializer.legacyAmpersand().serialize(event.getView().title());
         if (title.startsWith("&8Редактор лута: ")) {
             int rawSlot = event.getRawSlot();
-            if (rawSlot >= 54) return;
+            if (rawSlot < 0 || rawSlot >= 54) return;
 
-            ItemStack current = event.getCurrentItem();
-            if (event.getClick().isShiftClick() && event.getClick().isRightClick()) {
-                event.setCancelled(true);
+            String rarity = title.replace("&8Редактор лута: ", "").trim();
+            if (event.getClick().isRightClick() && !event.isShiftClick()) {
+                ItemStack current = event.getCurrentItem();
                 if (current != null && current.getType() != Material.AIR) {
-                    ItemStack clean = stripEditorMeta(current);
-                    HashMap<Integer, ItemStack> left = player.getInventory().addItem(clean);
-                    left.values().forEach(d -> player.getWorld().dropItemNaturally(player.getLocation(), d));
-                    event.getInventory().setItem(rawSlot, null);
-                    player.playSound(player.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.8f, 1.2f);
-                }
-                return;
-            }
-
-            if (current != null && current.getType() != Material.AIR && current.hasItemMeta()) {
-                Integer chance = current.getItemMeta().getPersistentDataContainer().get(chanceKey, PersistentDataType.INTEGER);
-                if (chance != null && (event.getClick().isLeftClick() || event.getClick().isRightClick()) && !event.getClick().isShiftClick()) {
                     event.setCancelled(true);
-                    int next = event.getClick().isLeftClick() ? Math.min(100, chance + 5) : Math.max(0, chance - 5);
-                    event.getInventory().setItem(rawSlot, buildEditorDisplayItem(current, next));
-                    player.playSound(player.getLocation(), Sound.UI_BUTTON_CLICK, 0.6f, 1.3f);
-                    return;
+                    saveEditorInventory(player, rarity, event.getInventory());
+                    pendingChances.put(player.getUniqueId(), new PendingChance(rarity, rawSlot));
+                    player.closeInventory();
+                    player.sendMessage(color("&eВведите шанс от 0.01 до 100 в чат (или &fcancel&e):"));
                 }
-            }
-
-            ItemStack cursor = event.getCursor();
-            if (cursor != null && cursor.getType() != Material.AIR) {
-                event.setCancelled(true);
-                int defaultChance = editorChances.getOrDefault(title + ":" + rawSlot, 50);
-                event.getInventory().setItem(rawSlot, buildEditorDisplayItem(cursor, defaultChance));
-                player.setItemOnCursor(null);
+            } else if (event.getCursor().getType() != Material.AIR) {
+                editorChances.putIfAbsent(rarity + ":" + rawSlot, 100.0);
             }
             return;
         }
@@ -787,35 +825,50 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
             }
         }
     }
-        @EventHandler
+
+    @EventHandler
     public void onInventoryClose(InventoryCloseEvent event) {
+        if (!(event.getPlayer() instanceof Player player)) return;
         String title = LegacyComponentSerializer.legacyAmpersand().serialize(event.getView().title());
-        if (title.startsWith("&8Редактор лута: ")) {
+        if (title.startsWith("&8Редактор лута: ") && !pendingChances.containsKey(player.getUniqueId())) {
             String rarity = title.replace("&8Редактор лута: ", "").trim();
-            Inventory inv = event.getInventory();
-            for (int i = 0; i < 54; i++) {
-                ItemStack item = inv.getItem(i);
-                if (item != null && item.getType() != Material.AIR) {
-                    int chance = 50;
-                    if (item.hasItemMeta()) {
-                        Integer savedChance = item.getItemMeta().getPersistentDataContainer().get(chanceKey, PersistentDataType.INTEGER);
-                        if (savedChance != null) chance = savedChance;
-                    }
-                    ItemStack clean = stripEditorMeta(item);
-                    lootConfig.set(rarity + "." + i + ".item", clean);
-                    lootConfig.set(rarity + "." + i + ".chance", chance);
-                    editorChances.put(title + ":" + i, chance);
-                } else {
-                    lootConfig.set(rarity + "." + i, null);
-                }
+            saveEditorInventory(player, rarity, event.getInventory());
+        }
+    }
+
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        pendingChances.remove(event.getPlayer().getUniqueId());
+    }
+
+    @EventHandler
+    public void onEditorChat(AsyncPlayerChatEvent event) {
+        PendingChance target = pendingChances.remove(event.getPlayer().getUniqueId());
+        if (target == null) return;
+
+        event.setCancelled(true);
+        Player player = event.getPlayer();
+        String raw = event.getMessage().trim();
+
+        Bukkit.getScheduler().runTask(this, () -> {
+            if (raw.equalsIgnoreCase("cancel")) {
+                player.sendMessage(color("&7Изменение шанса отменено."));
+                openLootEditor(player, target.rarity());
+                return;
             }
             try {
+                double chance = Double.parseDouble(raw.replace(',', '.'));
+                if (chance < 0.01 || chance > 100.0) throw new NumberFormatException();
+                lootConfig.set(target.rarity() + "." + target.slot() + ".chance", chance);
                 lootConfig.save(lootFile);
-                event.getPlayer().sendMessage(color("&aЛут для редкости &e" + rarity + " &aсохранён (54 слота, с шансами)!"));
-            } catch (IOException e) {
-                e.printStackTrace();
+                editorChances.put(target.rarity() + ":" + target.slot(), chance);
+                player.sendMessage(color("&aШанс обновлён: &e" + chance + "%"));
+                openLootEditor(player, target.rarity());
+            } catch (NumberFormatException | IOException ex) {
+                player.sendMessage(color("&cНеверный шанс! Введите число от 0.01 до 100 или &fcancel&c."));
+                pendingChances.put(player.getUniqueId(), target);
             }
-        }
+        });
     }
 
     @EventHandler
@@ -889,18 +942,7 @@ public class MagmaShulkerBoss extends JavaPlugin implements Listener, CommandExe
                     player.sendMessage(color("&cТакой редкости нет в config.yml!"));
                     return true;
                 }
-                String title = "&8Редактор лута: " + rarity;
-                Inventory editor = Bukkit.createInventory(null, 54, color(title));
-                for (int i = 0; i < 54; i++) {
-                    ItemStack saved = lootConfig.getItemStack(rarity + "." + i + ".item");
-                    if (saved == null) saved = lootConfig.getItemStack(rarity + "." + i);
-                    int chance = lootConfig.getInt(rarity + "." + i + ".chance", 50);
-                    if (saved != null && saved.getType() != Material.AIR) {
-                        editor.setItem(i, buildEditorDisplayItem(saved, chance));
-                        editorChances.put(title + ":" + i, chance);
-                    }
-                }
-                player.openInventory(editor);
+                openLootEditor(player, rarity);
             }
             case "pos1" -> {
                 if (!(sender instanceof Player player)) return true;
